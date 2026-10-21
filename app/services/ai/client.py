@@ -25,6 +25,7 @@ from app.models.usage_log import UsageLog
 
 DEEPSEEK_MODEL = "deepseek-chat"
 DEEPSEEK_REASONER_MODEL = "deepseek-reasoner"
+REASONER_MIN_MAX_TOKENS = 32768  # deepseek-reasoner default; ceiling is 64K
 
 
 def get_deepseek_client(*, beta: bool = False) -> AsyncOpenAI:
@@ -120,6 +121,11 @@ async def generate_text(
     """
     client = get_deepseek_client()
     model = DEEPSEEK_REASONER_MODEL if use_reasoner else DEEPSEEK_MODEL
+    if use_reasoner:
+        # The reasoner's max_tokens covers its chain-of-thought as well as the
+        # answer. At caller-sized caps R1 spent the whole budget thinking and
+        # returned an empty body (gap equity_bridge + scorecard, Oct 2026).
+        max_tokens = max(max_tokens, REASONER_MIN_MAX_TOKENS)
 
     # Reasoner doesn't support system messages — merge into user prompt.
     # NOTE: this loses prompt caching for reasoner calls (system prefix becomes

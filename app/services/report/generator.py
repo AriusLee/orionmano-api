@@ -38,6 +38,8 @@ REPORT_SECTIONS = {
             ("equity_bridge", "Financial Bridge to Listing Threshold"),
             ("scorecard", "IPO Readiness Scorecard"),
             ("gaps_recommendations", "Critical Gaps & Priority Actions"),
+            # Feeds the dashboard's workstreams, cost summary and Gantt.
+            ("roadmap", "Implementation Roadmap & Timeline"),
             ("conclusion", "Conclusion & Readiness Assessment"),
         ],
         "standard": [
