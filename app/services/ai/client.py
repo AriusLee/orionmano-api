@@ -27,10 +27,11 @@ DEEPSEEK_MODEL = "deepseek-chat"
 DEEPSEEK_REASONER_MODEL = "deepseek-reasoner"
 
 
-def get_deepseek_client() -> AsyncOpenAI:
+def get_deepseek_client(*, beta: bool = False) -> AsyncOpenAI:
+    # The beta endpoint is needed for chat prefix completion (continuations).
     return AsyncOpenAI(
         api_key=settings.DEEPSEEK_API_KEY,
-        base_url="https://api.deepseek.com",
+        base_url="https://api.deepseek.com/beta" if beta else "https://api.deepseek.com",
         timeout=120.0,
     )
 
@@ -102,6 +103,7 @@ async def generate_text(
     skill: str | None = None,
     company_id: uuid.UUID | None = None,
     report_id: uuid.UUID | None = None,
+    max_continuations: int = 0,
 ) -> str:
     """Generate text using DeepSeek API.
 
@@ -111,6 +113,10 @@ async def generate_text(
                       analysis, financial math, and multi-step logic.
         skill / company_id / report_id: Optional tags written to usage_log so
                       cost can be attributed downstream.
+        max_continuations: When the model stops on max_tokens
+                      (finish_reason == "length"), ask it to carry on from where
+                      it stopped, up to this many times. Report sections opt in;
+                      short classifier-style calls keep the default 0.
     """
     client = get_deepseek_client()
     model = DEEPSEEK_REASONER_MODEL if use_reasoner else DEEPSEEK_MODEL
@@ -129,32 +135,52 @@ async def generate_text(
             {"role": "user", "content": user_prompt},
         ]
 
-    started = time.monotonic()
-    error: str | None = None
-    response = None
-    try:
-        response = await client.chat.completions.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=messages,
-        )
-        return response.choices[0].message.content or ""
-    except Exception as e:
-        error = f"{type(e).__name__}: {str(e)[:300]}"
-        raise
-    finally:
-        latency_ms = int((time.monotonic() - started) * 1000)
-        usage = _extract_usage(getattr(response, "usage", None))
-        _spawn_log(_log_usage(
-            skill=skill,
-            company_id=company_id,
-            report_id=report_id,
-            model=model,
-            use_reasoner=use_reasoner,
-            usage=usage,
-            latency_ms=latency_ms,
-            error=error,
-        ))
+    parts: list[str] = []
+    for attempt in range(max_continuations + 1):
+        started = time.monotonic()
+        error: str | None = None
+        response = None
+        if parts:
+            # Prefix completion: the model resumes the exact text so far, so the
+            # seam lands cleanly even when the cut fell mid-word.
+            if attempt == 1:
+                client = get_deepseek_client(beta=True)
+            call_messages = messages + [{"role": "assistant", "content": "".join(parts), "prefix": True}]
+        else:
+            call_messages = messages
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                max_tokens=max_tokens,
+                messages=call_messages,
+            )
+        except Exception as e:
+            error = f"{type(e).__name__}: {str(e)[:300]}"
+            # A failed continuation keeps what we already have rather than
+            # losing the whole section.
+            if parts:
+                break
+            raise
+        finally:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            usage = _extract_usage(getattr(response, "usage", None))
+            _spawn_log(_log_usage(
+                skill=skill if attempt == 0 else f"{skill}:continue",
+                company_id=company_id,
+                report_id=report_id,
+                model=model,
+                use_reasoner=use_reasoner,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=error,
+            ))
+
+        choice = response.choices[0]
+        text = choice.message.content or ""
+        parts.append(text)
+        if choice.finish_reason != "length" or not text:
+            break
+    return "".join(parts)
 
 
 async def stream_text(

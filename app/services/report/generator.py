@@ -1110,6 +1110,15 @@ GAP_REASONER_SECTIONS = {
 # Max concurrent API calls (DeepSeek rate-limits aggressively on free/low tiers)
 MAX_CONCURRENT = 2
 
+# When a section hits its max_tokens cap, generate_text asks the model to
+# continue from where it stopped, up to this many times, instead of saving a
+# section that ends mid-sentence.
+SECTION_MAX_CONTINUATIONS = 2
+
+# Report sections run at deepseek-chat's output ceiling (8K). Length is set by
+# the tier's scope instruction, not by this number.
+REPORT_SECTION_MAX_TOKENS = 8192
+
 
 # ──────────────────────────────────────────────────────────────
 # Outstanding Items & Information Request — dedicated prompt
@@ -1952,9 +1961,6 @@ _VALUATION_PURPOSE_STATEMENT = (
     "statement or free-writing prospectus, and it does not constitute a fairness opinion."
 )
 
-# Sections that cover many items need more room than the per-tier budget
-# (DeepSeek's output cap is ~8k tokens).
-_SECTION_MAX_TOKENS: dict[str, int] = {"market_data_support": 4000, "market_data_detail": 8000}
 
 
 VALUATION_SECTION_INSTRUCTIONS = {
@@ -2316,6 +2322,7 @@ async def _generate_gap_parallel(
             skill="generate_report:gap_pass1",
             company_id=report.company_id,
             report_id=report.id,
+            max_continuations=SECTION_MAX_CONTINUATIONS,
         )
         content = _strip_duplicate_section_heading(content, section_title)
 
@@ -2351,6 +2358,7 @@ async def _generate_gap_parallel(
                 skill="generate_report:gap_pass2",
                 company_id=report.company_id,
                 report_id=report.id,
+                max_continuations=SECTION_MAX_CONTINUATIONS,
             )
             content = _strip_duplicate_section_heading(content, section_title)
             return ReportSection(
@@ -2625,28 +2633,11 @@ Tier: {tier.upper()} — {tier_instruction}
             rules_text = "\n".join(f"- {r}" for r in memory_rules)
             system_prompt += f"\n\n## Guidelines from past feedback (follow these strictly):\n{rules_text}\n"
 
-        max_tokens_per_section = {"essential": 800, "standard": 1500, "premium": 2500}.get(tier, 1500)
-        # Gap analysis and DD report need more tokens for the detailed transaction-grade sections.
-        # Outstanding-items and alternative reports share the same transaction-grade envelope.
-        if report_type in ("gap_analysis", "dd_report", "outstanding_items", "alternative_report"):
-            max_tokens_per_section = {"essential": 1000, "standard": 2000, "premium": 3000}.get(tier, 2000)
-        # Valuation sections carry Key Takeaways + tables + chart fences + narrative.
-        if report_type == "valuation_report":
-            max_tokens_per_section = {"essential": 1200, "standard": 2400, "premium": 3500}.get(tier, 2400)
-        # Industry reports pack chart JSON + markdown tables + dense prose +
-        # several <cite/> tags into every section. The standard envelope was
-        # truncating mid-cite-tag and mid-chart-JSON, so widen it.
-        if report_type == "industry_report":
-            max_tokens_per_section = {"essential": 1800, "standard": 3200, "premium": 4500}.get(tier, 3200)
-        elif report_type == "industry_drs":
-            # DRS sections are prospectus-grade prose plus chart JSON plus
-            # markdown tables — and several sections (regulatory_environment,
-            # competitive_landscape) cover multiple regimes/peers per section,
-            # so the 3200-token cap was cutting REMSEA's AML/CFT survey mid-
-            # sentence (Eric 2026-05-24 screenshot). DeepSeek-chat supports
-            # 8192 output tokens; lift the cap close to the ceiling for
-            # premium and well into safe territory for standard/essential.
-            max_tokens_per_section = {"essential": 2800, "standard": 5500, "premium": 7500}.get(tier, 5500)
+        # Tier controls scope through TIER_INSTRUCTIONS, never through the token
+        # cap. Per-tier caps (800-7500) kept cutting sections mid-sentence (DRS
+        # May 2026, JFX / Guerilla PLT gap reports Oct 2026), so every section
+        # gets the model ceiling; continuation in generate_text covers the rest.
+        max_tokens_per_section = REPORT_SECTION_MAX_TOKENS
 
         # Per-report-type user-prompt suffix
         if report_type in ("gap_analysis", "dd_report"):
@@ -2754,7 +2745,7 @@ Tier: {tier.upper()} — {tier_instruction}
                 # before it. On timeout/failure we write a clear placeholder and
                 # keep going so the report always completes; the analyst can
                 # regenerate the single section.
-                _section_timeout = 300 if use_reasoner else 200
+                _section_timeout = 420 if use_reasoner else 300
                 try:
                     if section_key == "market_sources" and report.valuation_version_id:
                         from app.services.valuation_model.market import sources_appendix
@@ -2764,11 +2755,12 @@ Tier: {tier.upper()} — {tier_instruction}
                             generate_text(
                                 system_prompt=system_prompt,
                                 user_prompt=base_user_prompt,
-                                max_tokens=_SECTION_MAX_TOKENS.get(section_key, max_tokens_per_section),
+                                max_tokens=max_tokens_per_section,
                                 use_reasoner=use_reasoner,
                                 skill=f"generate_report:{report_type}",
                                 company_id=report.company_id,
                                 report_id=report.id,
+                                max_continuations=SECTION_MAX_CONTINUATIONS,
                             ),
                             timeout=_section_timeout,
                         )
@@ -2823,7 +2815,7 @@ Tier: {tier.upper()} — {tier_instruction}
                 # cut). Retry once with a higher cap and an explicit
                 # "complete the section" nudge.
                 if report_type == "industry_drs" and _looks_truncated(content):
-                    retry_cap = min(int(max_tokens_per_section * 1.5), 8000)
+                    retry_cap = max_tokens_per_section
                     truncation_retry_prompt = (
                         base_user_prompt
                         + "\n\n**RETRY** — your previous response was cut off mid-sentence "
