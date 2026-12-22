@@ -879,7 +879,18 @@ def export_values_only(src_path: Path, dst_path: Path) -> tuple[bool, str]:
         )
 
 
-def export(json_path: Path, skeleton_path: Path, output_path: Path) -> ValidationResult:
+def add_actuals(src: Path, dst: Path, actuals: dict) -> bool:
+    """A copy of a finished workpaper with the "Actual vs Forecast" sheet
+    added. Every other sheet keeps its content. Returns whether the copy
+    carries computed values (needs LibreOffice)."""
+    from actuals_sheet import add_sheet  # type: ignore
+    wb = load_workbook(src)
+    add_sheet(wb, actuals, "roll_forward" if actuals.get("mode") == "roll_forward" else "tracking_only")
+    wb.save(dst)
+    return _recalc_with_libreoffice(dst)
+
+
+def export(json_path: Path, skeleton_path: Path, output_path: Path, actuals: dict | None = None) -> ValidationResult:
     if not skeleton_path.exists():
         # Auto-build skeleton if missing
         from build_skeleton import build  # type: ignore
@@ -915,6 +926,11 @@ def export(json_path: Path, skeleton_path: Path, output_path: Path) -> Validatio
     meta_ws.sheet_state = "hidden"
     meta_ws["A1"] = "inputs_json_baseline"
     meta_ws["A2"] = json.dumps(payload, default=str)
+    if payload.get("roll_forward") or actuals:
+        from actuals_sheet import add_sheet, apply_roll_forward  # type: ignore
+        rolled = apply_roll_forward(wb, payload)
+        if actuals:
+            add_sheet(wb, actuals, "roll_forward" if rolled or payload.get("roll_forward") else "tracking_only")
     wb.save(output_path)
 
     # Force Excel-formula recalc so the saved xlsx carries cached values for

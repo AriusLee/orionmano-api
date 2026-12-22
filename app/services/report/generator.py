@@ -2495,9 +2495,9 @@ async def generate_report_bg(
             # regenerate never silently switches the report to a newer model.
             # A report with no link explains the active version and is linked to it.
             version_payload = None
+            _v = None
             try:
                 from app.services.valuation_model import versions as _versions
-                _v = None
                 if report.valuation_version_id is not None:
                     _v = await _versions.get_version(db, company_id, report.valuation_version_id)
                 if _v is None:
@@ -2510,6 +2510,17 @@ async def generate_report_bg(
             except Exception:
                 version_payload = None
             extra_knowledge += _load_workpaper_context_for_report(company_id, version_payload)
+            # Eric 2026-12 — optional "Performance since the valuation date".
+            # Written from the computed comparison, not by the LLM.
+            try:
+                from app.services.financials.actuals import report_section
+                performance_section = await report_section(db, company_id, _v)
+            except Exception:
+                performance_section = None
+            if performance_section:
+                keys = [k for k, _ in sections]
+                at = keys.index("conclusion") if "conclusion" in keys else len(sections)
+                sections = [*sections[:at], ("actual_performance", "Performance Since the Valuation Date"), *sections[at:]]
             if market_variant and report.valuation_version_id is not None:
                 try:
                     from app.services.valuation_model.market import report_context_block
@@ -2752,6 +2763,8 @@ Tier: {tier.upper()} — {tier_instruction}
                     if section_key == "market_sources" and report.valuation_version_id:
                         from app.services.valuation_model.market import sources_appendix
                         content = await sources_appendix(db, report.valuation_version_id)
+                    elif section_key == "actual_performance":
+                        content = performance_section or ""
                     else:
                         content = await asyncio.wait_for(
                             generate_text(

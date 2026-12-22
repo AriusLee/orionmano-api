@@ -37,6 +37,7 @@ class Company(Base):
     pinned_cocos: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=dict)  # Eric 2026-05-18 — analyst-fixed include/selected_for_wacc per ticker; producer overlays onto payload.cocos after LLM
     business_development_plan: Mapped[str | None] = mapped_column(Text)  # Eric 2026-05-19 #9 — analyst-supplied BDP narrative; producer treats as authoritative context for revenue/growth/margin justification
     additional_revenue_streams: Mapped[list[Any] | None] = mapped_column(JSONB, default=list)  # user-defined revenue streams [{name, description, base_year_revenue, start_year, growth_override, gross_margin_override, opex_pct_override, contractual_support}]; producer maps onto projections.segments, web-researches growth when no override
+    actuals_tracking: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=dict)  # Eric 2026-12 — interim/annual tracking settings {mode, pro_rata_basis, manual_seasonality, variance_bands, baseline_version, forecast_source, include_in_report, ev_change_limit}
     industry_report_addendum: Mapped[str | None] = mapped_column(Text)  # Eric 2026-05-23 — analyst-supplied disclosures (BDP highlights, recent launches, niche context) injected into industry_report generation as authoritative context
     report_tier: Mapped[str] = mapped_column(String(20), default="standard")  # essential, standard, premium
     logo_path: Mapped[str | None] = mapped_column(String(500))

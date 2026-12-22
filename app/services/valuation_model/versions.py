@@ -34,7 +34,12 @@ TRIGGER_LABELS = {
     "qa_change": "Counterparty Q&A change",
     "restore": "Restored",
     "legacy_import": "Imported (earlier run)",
+    "roll_forward": "Rolled forward with actuals",
+    "rebase": "Re-based to latest actuals",
 }
+
+# A regenerate that moves EV by more than this waits for the analyst.
+EV_JUMP_LIMIT = 0.25
 
 
 def _valuations_dir() -> Path:
@@ -171,11 +176,12 @@ async def active_version(db: AsyncSession, company_id: uuid.UUID) -> ValuationVe
 
 async def latest_version(db: AsyncSession, company_id: uuid.UUID) -> ValuationVersion | None:
     """Newest version regardless of status — the comp-set lock reads this,
-    because a regenerate suspends the active one while it runs."""
+    because a regenerate suspends the active one while it runs. Runs held
+    back or rejected for moving EV too far don't count."""
     await import_legacy(db, company_id)
     return (await db.execute(
         select(ValuationVersion)
-        .where(ValuationVersion.company_id == company_id)
+        .where(ValuationVersion.company_id == company_id, ValuationVersion.status.not_in(("pending", "discarded")))
         .order_by(ValuationVersion.version_no.desc())
         .limit(1)
     )).scalar_one_or_none()
@@ -227,6 +233,61 @@ async def reinstate(db: AsyncSession, company_id: uuid.UUID, version_id: uuid.UU
     await db.commit()
 
 
+async def hold_if_ev_jumped(
+    db: AsyncSession, company_id: uuid.UUID, new_id: uuid.UUID | None, previous_id: uuid.UUID | None,
+) -> dict[str, Any] | None:
+    """After a regenerate: when EV moved by more than EV_JUMP_LIMIT, put the
+    previous version back as current and park the new one as `pending`.
+    Returns the change for the page to ask about, or None."""
+    if new_id is None or previous_id is None:
+        return None
+    new = await get_version(db, company_id, new_id)
+    old = await get_version(db, company_id, previous_id)
+    if new is None or old is None or not old.ev or new.ev is None:
+        return None
+    change = (new.ev - old.ev) / abs(old.ev)
+    if abs(change) <= EV_JUMP_LIMIT:
+        return None
+    new.status, old.status = "pending", "active"
+    await db.commit()
+    return _pending_payload(new, old)
+
+
+async def waiting_for_confirmation(db: AsyncSession, company_id: uuid.UUID) -> dict[str, Any] | None:
+    """The newest pending version against the current one, if there is one."""
+    new = (await db.execute(
+        select(ValuationVersion)
+        .where(ValuationVersion.company_id == company_id, ValuationVersion.status == "pending")
+        .order_by(ValuationVersion.version_no.desc()).limit(1)
+    )).scalar_one_or_none()
+    old = await active_version(db, company_id) if new is not None else None
+    return _pending_payload(new, old) if new is not None and old is not None else None
+
+
+def _pending_payload(new: ValuationVersion, old: ValuationVersion) -> dict[str, Any]:
+    change = (new.ev - old.ev) / abs(old.ev) if old.ev and new.ev is not None else None
+    return {"version_id": str(new.id), "version_no": new.version_no, "previous_version_no": old.version_no,
+            "ev_before": old.ev, "ev_after": new.ev, "change_pct": change, "limit": EV_JUMP_LIMIT,
+            "currency": new.currency, "unit": new.unit}
+
+
+async def decide_pending(db: AsyncSession, company_id: uuid.UUID, version_id: uuid.UUID, accept: bool) -> ValuationVersion | None:
+    """Make a pending version current, or set it aside as history."""
+    v = await get_version(db, company_id, version_id)
+    if v is None or v.status != "pending":
+        return None
+    if accept:
+        await db.execute(
+            update(ValuationVersion)
+            .where(ValuationVersion.company_id == company_id, ValuationVersion.status == "active")
+            .values(status="superseded")
+        )
+    v.status = "active" if accept else "discarded"
+    await db.commit()
+    await db.refresh(v)
+    return v
+
+
 async def record(
     db: AsyncSession,
     *,
@@ -250,6 +311,12 @@ async def record(
             .limit(1)
         )).scalar_one_or_none()
         parent_id = prev
+    # A new run settles any earlier one still waiting for confirmation.
+    await db.execute(
+        update(ValuationVersion)
+        .where(ValuationVersion.company_id == company_id, ValuationVersion.status == "pending")
+        .values(status="discarded")
+    )
     await db.execute(
         update(ValuationVersion)
         .where(ValuationVersion.company_id == company_id, ValuationVersion.status == "active")

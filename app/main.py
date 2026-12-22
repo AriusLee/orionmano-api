@@ -57,6 +57,17 @@ _COLUMN_UPGRADES: list[str] = [
     "ALTER TABLE market_evidence ADD COLUMN IF NOT EXISTS suggested_display VARCHAR(200)",
     "ALTER TABLE market_evidence ADD COLUMN IF NOT EXISTS suggested_basis TEXT",
     "ALTER TABLE market_evidence ADD COLUMN IF NOT EXISTS suggested_impact JSONB",
+    # Eric 2026-12 — latest financials (interim / annual) vs forecast.
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS start_date DATE",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS months_covered INTEGER",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS cumulative BOOLEAN",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS basis VARCHAR(30)",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS role VARCHAR(20)",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS fx_to_model DOUBLE PRECISION",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS one_off_items JSONB",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS segments JSONB",
+    "ALTER TABLE financial_periods ADD COLUMN IF NOT EXISTS feeds_model BOOLEAN NOT NULL DEFAULT true",
+    "ALTER TABLE companies ADD COLUMN IF NOT EXISTS actuals_tracking JSONB DEFAULT '{}'::jsonb",
 ]
 
 
@@ -96,6 +107,16 @@ async def lifespan(app: FastAPI):
             "error = 'Interrupted by a server restart — re-check.' "
             "WHERE assessment = 'pending'"
         ))
+    # Periods from before 2026-12 get their type, dates and role from the
+    # label and sources. Figures and locks are not touched.
+    try:
+        from app.database import async_session
+        from app.services.financials.store import fill_period_metadata
+        async with async_session() as session:
+            await fill_period_metadata(session)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("period metadata backfill failed")
     # Create upload dir
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     yield

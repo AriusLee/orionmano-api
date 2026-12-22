@@ -139,9 +139,17 @@ def normalize_period(label: str) -> tuple[str, str, int | None]:
     if split_m:
         end = split_m.group(2)
         year = int(end) if len(end) == 4 else int(split_m.group(1)[:2] + end)
+    # An actual held next to that year's stored forecast: "FY2026A".
+    if re.fullmatch(r"fy ?(?:19|20)\d{2} ?a", low):
+        return f"FY{year}A", "annual", year
     for pattern, tag in _INTERIM_TOKENS:
         if pattern.search(spaced):
             return (f"{tag}_{year}" if year else raw.upper()), "interim", year
+    # Any other year-to-date length: "10M_2026", "ten months" stays free text.
+    nm = re.search(r"\b(\d{1,2})m\b", spaced)
+    if nm and year is not None and 1 <= int(nm.group(1)) <= 11:
+        n = int(nm.group(1))
+        return f"{'Q1' if n == 3 else f'{n}M'}_{year}", "interim", year
     if year is not None:
         return f"FY{year}", "annual", year
     return raw.upper() or "UNKNOWN", "interim", None

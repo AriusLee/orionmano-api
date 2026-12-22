@@ -246,10 +246,41 @@ def _projections(inputs: dict) -> dict[str, list[float]]:
     }
 
 
+def _roll_forward(inputs: dict, proj: dict) -> dict[str, Any] | None:
+    """Blend actuals into the forecast year in progress (Eric 2026-12).
+
+    `inputs.roll_forward.deltas` says how much the actual differs from the
+    forecast it replaces, per model year. Only those years' cash flows change:
+    projections, terminal value and multiples stay on the baseline."""
+    rf = _g(inputs, "roll_forward")
+    if not isinstance(rf, dict) or not isinstance(rf.get("deltas"), list):
+        return None
+    tax = _g(inputs, "tax", default={}) or {}
+    eff = tax.get("effective_rate_override")
+    eff = float(eff if eff is not None else (tax.get("rate_high") or 0))
+    fcff, years = list(proj["fcff"]), []
+    for d in rf["deltas"]:
+        i = int(d["y"]) - 1
+        if not 0 <= i < len(fcff):
+            continue
+        ebitda = proj["ebitda"][i] + float(d.get("ebitda") or 0)
+        da = proj["da"][i] - float(d.get("da") or 0)  # stored negative
+        ebit = ebitda + da
+        tax_amt = -max(ebit, 0) * eff
+        capex = proj["capex"][i] - float(d.get("capex") or 0)
+        fcff[i] = ebit + tax_amt - da + capex + proj["d_nwc"][i]
+        years.append({"y": i + 1, "ebitda": ebitda, "da": da, "ebit": ebit, "tax": tax_amt, "capex": capex,
+                      "d_nwc": proj["d_nwc"][i], "fcff": fcff[i], "baseline_fcff": proj["fcff"][i],
+                      "delta_fcff": fcff[i] - proj["fcff"][i]})
+    return {"label": rf.get("label"), "fcff": fcff, "years": years}
+
+
 def _dcf_ev(fcff: list[float], wacc: float, terminal_method: str,
             terminal_g: float, exit_multiple_value: float | None,
-            terminal_metric_y5: float) -> dict[str, float]:
-    """Discount explicit FCFF + terminal value to enterprise value."""
+            terminal_metric_y5: float, terminal_fcff: float | None = None) -> dict[str, float]:
+    """Discount explicit FCFF + terminal value to enterprise value.
+    `terminal_fcff` is the final-year cash flow the terminal value grows from
+    when it differs from the discounted one (a roll-forward never moves it)."""
     if wacc <= 0:
         return {"sum_pv_explicit": 0.0, "terminal_value": 0.0,
                 "pv_terminal": 0.0, "ev": 0.0}
@@ -262,7 +293,7 @@ def _dcf_ev(fcff: list[float], wacc: float, terminal_method: str,
     if terminal_method == "exit_multiple" and exit_multiple_value:
         tv = float(terminal_metric_y5) * float(exit_multiple_value)
     else:
-        tv = (fcff[-1] * (1 + terminal_g)) / (wacc - terminal_g) if wacc > terminal_g else 0.0
+        tv = ((fcff[-1] if terminal_fcff is None else terminal_fcff) * (1 + terminal_g)) / (wacc - terminal_g) if wacc > terminal_g else 0.0
     pv_tv = tv / ((1 + wacc) ** len(fcff)) if fcff else 0.0
     return {
         "sum_pv_explicit": pv,
@@ -592,8 +623,9 @@ def _validation_flags(inputs: dict, proj: dict, cross_checks: dict) -> list[dict
 
 
 def _sensitivity_grid(fcff: list[float], wacc_base: float, terminal_g_base: float,
-                      inputs: dict) -> dict[str, Any]:
+                      inputs: dict, terminal_fcff: float | None = None) -> dict[str, Any]:
     """7×7 grid (WACC × terminal g) of EV under Gordon-growth terminal."""
+    last = fcff[-1] if terminal_fcff is None else terminal_fcff
     sens = _g(inputs, "sensitivity", default={}) or {}
     w_step = float(sens.get("wacc_step") or 0.005)
     w_count = int(sens.get("wacc_count") or 3)
@@ -611,7 +643,7 @@ def _sensitivity_grid(fcff: list[float], wacc_base: float, terminal_g_base: floa
                 row.append(None)
                 continue
             pv = sum(cf / ((1 + w) ** y) for y, cf in enumerate(fcff, start=1))
-            tv = (fcff[-1] * (1 + g)) / (w - g)
+            tv = (last * (1 + g)) / (w - g)
             pv_tv = tv / ((1 + w) ** len(fcff))
             row.append(pv + pv_tv)
         grid.append(row)
@@ -635,8 +667,11 @@ def compute_summary(inputs: dict) -> dict[str, Any]:
     t_exit = terminal.get("exit_multiple_value")
     ebitda_y5 = proj["ebitda"][-1] if proj["ebitda"] else 0
 
-    dcf_pm = _dcf_ev(proj["fcff"], wacc_pm["wacc"], t_method, t_growth, t_exit, ebitda_y5)
-    dcf_indep = _dcf_ev(proj["fcff"], wacc_indep["wacc"], t_method, t_growth, t_exit, ebitda_y5)
+    rolled = _roll_forward(inputs, proj)
+    fcff = rolled["fcff"] if rolled else proj["fcff"]
+    t_fcff = proj["fcff"][-1] if proj["fcff"] else 0.0
+    dcf_pm = _dcf_ev(fcff, wacc_pm["wacc"], t_method, t_growth, t_exit, ebitda_y5, t_fcff)
+    dcf_indep = _dcf_ev(fcff, wacc_indep["wacc"], t_method, t_growth, t_exit, ebitda_y5, t_fcff)
 
     hist_net_debt = _historical_net_debt(inputs)
     bridge_pm = _equity_bridge(dcf_pm["ev"], inputs, hist_net_debt)
@@ -650,7 +685,7 @@ def compute_summary(inputs: dict) -> dict[str, Any]:
     coco_stats = _coco_stats(inputs)
     ff = _football_field(dcf_pm["ev"], dcf_indep["ev"], coco_stats, proj,
                          inputs, bridge_pm)
-    sens = _sensitivity_grid(proj["fcff"], wacc_pm["wacc"], t_growth, inputs)
+    sens = _sensitivity_grid(fcff, wacc_pm["wacc"], t_growth, inputs, t_fcff)
 
     cross = _cross_checks(dcf_pm["ev"], ff, coco_stats, inputs)
     flags = _validation_flags(inputs, proj, cross)
@@ -711,6 +746,7 @@ def compute_summary(inputs: dict) -> dict[str, Any]:
         "concluded": concluded,
         "cross_checks": cross,
         "validation_flags": flags,
+        "roll_forward": rolled,
         "terminal": {"method": t_method, "growth_rate": t_growth,
                      "nominal_gdp_growth": terminal.get("nominal_gdp_growth")},
     }

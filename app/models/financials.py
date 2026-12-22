@@ -21,7 +21,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import String, Float, Text, Boolean, Date, DateTime, ForeignKey, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -39,6 +39,26 @@ class FinancialPeriod(Base):
     # Fiscal year the period belongs to (2024 for FY2024 and H1_2024).
     fiscal_year: Mapped[int | None] = mapped_column()
     end_date: Mapped[date | None] = mapped_column(Date)
+    # Latest financials (Eric 2026-12). Set for every period: by the entry
+    # form, or from the label and sources (store.fill_period_metadata).
+    start_date: Mapped[date | None] = mapped_column(Date)
+    months_covered: Mapped[int | None] = mapped_column()
+    # True = year to date (H1, 9M); False = one stretch of it (Q3 alone).
+    cumulative: Mapped[bool | None] = mapped_column(Boolean)
+    # management_accounts | reviewed | audited
+    basis: Mapped[str | None] = mapped_column(String(30))
+    # actual | forecast
+    role: Mapped[str | None] = mapped_column(String(20))
+    # Model currency per 1 unit of this period's currency, when the analyst
+    # gave one (a period-average rate). Null = the valuation's own rate.
+    fx_to_model: Mapped[float | None] = mapped_column(Float)
+    # [{line, amount, note}] in the period's own currency and unit
+    one_off_items: Mapped[list | None] = mapped_column(JSONB)
+    # [{name, revenue}] in the period's own currency and unit
+    segments: Mapped[list | None] = mapped_column(JSONB)
+    # False = entered to track the forecast only. The producer's five-year
+    # history skips it until the analyst re-bases the valuation on it.
+    feeds_model: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     locked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     locked_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

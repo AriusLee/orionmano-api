@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import date
 from pathlib import Path
 from uuid import UUID
 
@@ -20,6 +21,7 @@ from app.models.user import User
 from app.services.agent.context import AgentContext
 from app.services.agent.registry import registry
 from app.services.agent.skill import SkillStatus
+from app.services.financials import actuals
 from app.services.valuation_model import versions
 
 logger = logging.getLogger(__name__)
@@ -128,6 +130,23 @@ async def _reinstate(db: AsyncSession, company_id: UUID, path: Path | None, vers
     await versions.reinstate(db, company_id, version_id)
 
 
+async def _hold_if_ev_jumped(
+    db: AsyncSession, company_id: UUID, run: dict, previous_path: Path | None, previous_id: UUID | None,
+) -> dict | None:
+    """Eric 2026-12: a regenerate that moves EV by more than ±25% doesn't
+    become current until the analyst confirms it."""
+    vid = run.get("version_id")
+    held = await versions.hold_if_ev_jumped(db, company_id, UUID(vid) if vid else None, previous_id)
+    if held is not None:
+        # The legacy summary files mirror the version status.
+        new = await versions.get_version(db, company_id, UUID(vid))
+        if new is not None and new.xlsx_filename:
+            _set_summary_status((_valuations_dir() / new.xlsx_filename).with_suffix(".summary.json"), "superseded")
+        if previous_path is not None:
+            _set_summary_status(previous_path, "active")
+    return held
+
+
 class GenerateWorkpaperRequest(BaseModel):
     """Per-valuation run-config knobs supplied by the user at Generate/Regenerate time."""
     target_valuation: float | None = None  # Eric 2026-05-08 item 1; actual currency units
@@ -201,6 +220,7 @@ async def generate_workpaper(
         "report_id": payload.get("report_id"),
         "version_id": payload.get("version_id"),
         "version_no": payload.get("version_no"),
+        "needs_confirmation": await _hold_if_ev_jumped(db, company_id, payload, prev_active_path, prev_version_id),
     }
 
 
@@ -217,7 +237,7 @@ async def latest_workpaper(
     """
     version = await versions.active_version(db, company_id)
     if version is not None:
-        return versions.to_payload(version)
+        return {**versions.to_payload(version), "needs_confirmation": await versions.waiting_for_confirmation(db, company_id)}
     summary = _latest_summary_for(company_id)
     if summary is None:
         raise HTTPException(status_code=404, detail="No valuation workpaper generated yet")
@@ -312,6 +332,70 @@ async def restore_version(
     if v is None:
         raise HTTPException(status_code=404, detail="Version not found")
     return versions.to_list_item(v)
+
+
+class PendingDecision(BaseModel):
+    accept: bool
+
+
+@router.post("/versions/{version_id}/decide")
+async def decide_version(
+    company_id: UUID,
+    version_id: UUID,
+    body: PendingDecision,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Accept or set aside a run held back because EV moved past the limit."""
+    before = await versions.active_version(db, company_id)
+    v = await versions.decide_pending(db, company_id, version_id, body.accept)
+    if v is None:
+        raise HTTPException(status_code=404, detail="No version waiting for confirmation")
+    if body.accept:
+        for x, status in ((before, "superseded"), (v, "active")):
+            if x is not None and x.xlsx_filename:
+                _set_summary_status((_valuations_dir() / x.xlsx_filename).with_suffix(".summary.json"), status)
+    return versions.to_list_item(v)
+
+
+class ActualsRun(BaseModel):
+    confirm: bool = False
+    reason: str | None = None
+    valuation_date: date | None = None
+
+
+@router.get("/roll-forward/preview")
+async def roll_forward_preview(company_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """The EV bridge a roll-forward would give. Changes nothing."""
+    return await _actuals_run(actuals.roll_forward_preview(db, company_id))
+
+
+@router.post("/roll-forward")
+async def roll_forward(company_id: UUID, body: ActualsRun, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Replace the forecast months covered by actuals, as a new version."""
+    return await _actuals_run(actuals.roll_forward(db, company_id, user.id, body.reason, body.confirm))
+
+
+@router.get("/rebase/preview")
+async def rebase_preview(company_id: UUID, valuation_date: date | None = None, db: AsyncSession = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """Everything a re-base would change. Changes nothing."""
+    return await _actuals_run(actuals.rebase_preview(db, company_id, valuation_date))
+
+
+@router.post("/rebase")
+async def rebase(company_id: UUID, body: ActualsRun, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Move the base year and valuation date to the latest actuals, as a new version."""
+    return await _actuals_run(actuals.rebase(db, company_id, user.id, body.confirm, body.reason, body.valuation_date))
+
+
+async def _actuals_run(call):
+    try:
+        return await call
+    except actuals.ActualsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/values-only")
@@ -423,6 +507,7 @@ async def regenerate_from_inputs(
         "report_id": out.get("report_id"),
         "version_id": out.get("version_id"),
         "version_no": out.get("version_no"),
+        "needs_confirmation": await _hold_if_ev_jumped(db, company_id, out, prev_active_path, prev_version_id),
     }
 
 
@@ -524,6 +609,7 @@ async def regenerate_from_xlsx(
         "report_id": out.get("report_id"),
         "version_id": out.get("version_id"),
         "version_no": out.get("version_no"),
+        "needs_confirmation": await _hold_if_ev_jumped(db, company_id, out, prev_active_path, prev_version_id),
         "parsed_inputs": payload,
     }
 

@@ -10,6 +10,8 @@ from app.config import settings
 from app.database import get_db, async_session
 from app.models.user import User
 from app.models.company import Company
+from app.services.financials.interim import fye_month
+from app.services.financials.store import reset_period_dates
 from app.schemas.company import CompanyCreate, CompanyUpdate, CompanyResponse
 from app.api.deps import get_current_user
 
@@ -108,9 +110,13 @@ async def update_company(
     company = result.scalar_one_or_none()
     if not company:
         raise HTTPException(status_code=404, detail="Company not found")
+    year_end = fye_month(company.fye_annual)
     for key, value in req.model_dump(exclude_unset=True).items():
         setattr(company, key, value)
     await db.commit()
+    if fye_month(company.fye_annual) != year_end:
+        # Interim periods belong to a different fiscal year now.
+        await reset_period_dates(db, company_id)
     await db.refresh(company)
     return company
 

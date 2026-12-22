@@ -30,9 +30,9 @@ class ValuationVersion(Base):
     version_no: Mapped[int] = mapped_column(Integer, nullable=False)
     # The version this one was derived from (the active one when it was made).
     parent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("valuation_versions.id"))
-    # active | superseded
+    # active | superseded | pending (moved EV past the limit; waits for the analyst) | discarded (they said no)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
-    # generate | regenerate_inputs | regenerate_xlsx | qa_change | restore | legacy_import
+    # generate | regenerate_inputs | regenerate_xlsx | qa_change | restore | legacy_import | roll_forward | rebase
     trigger: Mapped[str] = mapped_column(String(30), nullable=False, default="generate")
     # Short human description, e.g. "Q&A #4 — WACC specific risk premium 3% → 2%".
     note: Mapped[str | None] = mapped_column(Text)

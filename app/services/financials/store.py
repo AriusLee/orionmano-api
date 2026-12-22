@@ -18,7 +18,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -31,7 +31,9 @@ from app.models.financials import (
     FinancialFigureAmendment,
     FinancialPeriod,
 )
+from app.models.company import Company
 from app.services.financials import catalogue as cat
+from app.services.financials import interim
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +154,86 @@ async def get_or_create_period(
         # Initialised so code can append to it without a lazy load (async).
         figures=[],
     )
+    fye = interim.fye_month((await db.execute(
+        select(Company.fye_annual).where(Company.id == company_id))).scalar_one_or_none())
+    set_period_dates(period, fye)
     db.add(period)
     await db.flush()
     return period
+
+
+def set_period_dates(period: FinancialPeriod, fye: int | None) -> None:
+    """Dates, months and cumulative from the period code. Only fills blanks,
+    and leaves the dates and fiscal year alone while the year end is unknown."""
+    win = interim.window_for_label(period.label)
+    if win is None or period.fiscal_year is None:
+        return
+    if period.months_covered is None:
+        period.months_covered = win[1] - win[0]
+    if period.cumulative is None:
+        period.cumulative = win[0] == 0
+    if fye is None:
+        return
+    if period.start_date is None and period.end_date is None:
+        period.fiscal_year = interim.fiscal_year_for_label(period.label, fye) or period.fiscal_year
+    fs = interim.fy_start(period.fiscal_year, fye)
+    if period.start_date is None:
+        period.start_date = interim.month_first(fs + win[0])
+    if period.end_date is None:
+        period.end_date = interim.month_last(fs + win[1])
+
+
+async def reset_period_dates(db: AsyncSession, company_id: uuid.UUID) -> None:
+    """After the fiscal year end changes: work the dates out again for periods
+    that only have them from their code. A period entered through the form has
+    a basis and keeps the dates the analyst gave. Commits."""
+    for p in (await db.execute(select(FinancialPeriod).where(
+            FinancialPeriod.company_id == company_id, FinancialPeriod.basis.is_(None)))).scalars().all():
+        p.start_date = p.end_date = p.role = None
+    await db.flush()
+    await fill_period_metadata(db, company_id)
+    await db.commit()
+
+
+def infer_role(period: FinancialPeriod, docs: dict[uuid.UUID, Document], created: date | None) -> str:
+    """forecast when the period had not ended by the time its figures were
+    recorded, or when every source is a projections document; else actual."""
+    if created is not None:
+        # Without an end date, a year after the current one is still certain.
+        ahead = period.end_date > created if period.end_date else (period.fiscal_year or 0) > created.year
+        if ahead:
+            return "forecast"
+    sources = [docs[f.source_document_id] for f in period.figures if f.source_document_id in docs]
+    if sources and all(is_projection(d) for d in sources):
+        return "forecast"
+    return "actual"
+
+
+def is_projection(doc: Document) -> bool:
+    cats = set(doc.categories or []) | ({doc.category} if doc.category else set())
+    return "projections" in cats and not cats & {"audit_report", "financial_statements", "management_accounts", "prospectus"}
+
+
+async def fill_period_metadata(db: AsyncSession, company_id: uuid.UUID | None = None) -> int:
+    """Set type, dates, months and role on periods that don't have them yet.
+    Never changes a figure, a lock or a value already set. Commits."""
+    q = select(FinancialPeriod).where(FinancialPeriod.role.is_(None))
+    if company_id is not None:
+        q = q.where(FinancialPeriod.company_id == company_id)
+    periods = (await db.execute(q)).scalars().all()
+    if not periods:
+        return 0
+    companies = {p.company_id for p in periods}
+    fyes = dict((await db.execute(select(Company.id, Company.fye_annual).where(Company.id.in_(companies)))).all())
+    docs = {d.id: d for d in (await db.execute(select(Document).where(Document.company_id.in_(companies)))).scalars().all()}
+    for p in periods:
+        set_period_dates(p, interim.fye_month(fyes.get(p.company_id)))
+        # The latest moment a figure was written is when the period was last
+        # a statement about the past or the future.
+        stamps = [f.updated_at or f.created_at for f in p.figures if f.updated_at or f.created_at] or [p.created_at]
+        p.role = infer_role(p, docs, max(s for s in stamps if s).date() if any(stamps) else None)
+    await db.commit()
+    return len(periods)
 
 
 async def _periods(db: AsyncSession, company_id: uuid.UUID) -> dict[str, FinancialPeriod]:
@@ -180,6 +259,7 @@ async def sync_document(db: AsyncSession, doc: Document) -> dict[str, int]:
     ))
     periods = await _periods(db, doc.company_id)
     rank = source_rank(doc)
+    figures = _route_actuals(figures, periods, doc, target)
     company_docs = {
         d.id: d for d in (await db.execute(select(Document).where(Document.company_id == doc.company_id))).scalars().all()
     }
@@ -245,7 +325,26 @@ async def sync_document(db: AsyncSession, doc: Document) -> dict[str, int]:
 
     stats["needs_review"] = _flag_reviews(doc, periods)
     await db.commit()
+    await fill_period_metadata(db, doc.company_id)
     return stats
+
+
+def _route_actuals(
+    figures: list[ExtractedFigure], periods: dict[str, FinancialPeriod], doc: Document, target: str | None,
+) -> list[ExtractedFigure]:
+    """Accounts for a year we hold a FORECAST for go to that year's actual
+    column (FY2026A), so the stored forecast is never overwritten."""
+    today = (doc.created_at or datetime.now(timezone.utc)).date()
+    for f in figures:
+        actual = f"{f.period_label}A"
+        if f.period_type != "annual" or f.period_label.endswith("A"):
+            continue
+        held = periods.get(f.period_label)
+        is_accounts = source_rank(doc) >= 2 and not is_projection(doc)
+        ended = held is not None and (held.end_date <= today if held.end_date else (held.fiscal_year or 9999) <= today.year)
+        if target == actual or (held is not None and held.role == "forecast" and is_accounts and ended):
+            f.period_label = actual
+    return figures
 
 
 # ─── Needs review ────────────────────────────────────────────────────────────
@@ -565,13 +664,23 @@ async def resolve_discrepancy(
 # ─── Read model for the API ──────────────────────────────────────────────────
 
 def _period_sort_key(p: FinancialPeriod) -> tuple:
-    order = {"FY": 9, "H2": 8, "Q4": 7, "9M": 6, "Q3": 5, "H1": 4, "Q2": 3, "Q1": 2}
-    tag = p.label.split("_")[0] if "_" in p.label else p.label[:2]
-    return (p.fiscal_year or 0, 1 if p.period_type == "annual" else 0, order.get(tag, 0), p.label)
+    win = interim.window_for_label(p.label) or (0, 0)
+    # By where the period ends, then year-to-date after the single quarter.
+    return (p.fiscal_year or 0, 1 if p.period_type == "annual" else 0, win[1], win[1] - win[0], p.label)
+
+
+def _period_basis(p: FinancialPeriod, doc_basis: dict[uuid.UUID, str | None]) -> str | None:
+    """The basis most of the period's figures come from, when not set."""
+    found = [doc_basis.get(f.source_document_id) for f in p.figures if doc_basis.get(f.source_document_id)]
+    top = max(set(found), key=found.count) if found else None
+    return "management_accounts" if top == "management accounts" else top
 
 
 async def table(db: AsyncSession, company_id: uuid.UUID) -> dict[str, Any]:
     await ensure_synced(db, company_id)
+    await fill_period_metadata(db, company_id)
+    from app.services.financials.actuals import model_units
+    units = await model_units(db, company_id)
     periods = sorted(
         (await db.execute(select(FinancialPeriod).where(FinancialPeriod.company_id == company_id))).scalars().all(),
         key=_period_sort_key,
@@ -599,6 +708,9 @@ async def table(db: AsyncSession, company_id: uuid.UUID) -> dict[str, Any]:
                 "currency": f.currency,
                 "unit": f.unit,
                 "unit_multiplier": f.unit_multiplier,
+                # The same figure in the valuation's currency and unit; null
+                # when there is no rate for it. The stored figure is as reported.
+                "normalized": units.convert(f.value, f.unit_multiplier, f.currency, p.fx_to_model) if units else None,
                 "source_document_id": str(f.source_document_id) if f.source_document_id else None,
                 "source_document_name": doc_names.get(f.source_document_id),
                 "source_page": f.source_page,
@@ -633,7 +745,16 @@ async def table(db: AsyncSession, company_id: uuid.UUID) -> dict[str, Any]:
                 "label": p.label,
                 "period_type": p.period_type,
                 "fiscal_year": p.fiscal_year,
+                "start_date": p.start_date.isoformat() if p.start_date else None,
                 "end_date": p.end_date.isoformat() if p.end_date else None,
+                "months_covered": p.months_covered,
+                "cumulative": p.cumulative,
+                "basis": p.basis or _period_basis(p, doc_basis),
+                "role": p.role or "actual",
+                "fx_to_model": p.fx_to_model,
+                "one_off_items": p.one_off_items or [],
+                "segments": p.segments or [],
+                "feeds_model": p.feeds_model,
                 "locked": p.locked,
                 "locked_at": p.locked_at.isoformat() if p.locked_at else None,
                 "locked_by": users.get(p.locked_by),
@@ -645,6 +766,7 @@ async def table(db: AsyncSession, company_id: uuid.UUID) -> dict[str, Any]:
             {**r, "empty": True} for r in rows.values() if not r["values"] and r["key"] in cat.BY_KEY
         ],
         "statements": [{"key": k, "label": v} for k, v in cat.STATEMENT_LABELS.items()],
+        "model_units": {"currency": units.currency, "unit": units.unit} if units else None,
         "discrepancies": [
             {
                 "id": str(d.id),
@@ -705,14 +827,18 @@ class HistoryPlan:
 
 async def history_plan(db: AsyncSession, company_id: uuid.UUID) -> HistoryPlan | None:
     await ensure_synced(db, company_id)
+    await fill_period_metadata(db, company_id)
     periods = (await db.execute(
         select(FinancialPeriod).where(
             FinancialPeriod.company_id == company_id,
             FinancialPeriod.period_type == "annual",
             FinancialPeriod.fiscal_year.is_not(None),
+            # A forecast column is not history, and an actual entered only to
+            # track the forecast is not either until the analyst re-bases.
+            FinancialPeriod.feeds_model.is_(True),
         )
     )).scalars().all()
-    periods = [p for p in periods if p.figures]
+    periods = [p for p in periods if p.figures and p.role != "forecast"]
     if not periods:
         return None
     by_year = {p.fiscal_year: p for p in periods}

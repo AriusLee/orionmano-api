@@ -233,7 +233,7 @@ class GenerateValuationWorkpaperSkill(Skill):
 
         try:
             from export_workpaper import export  # type: ignore
-            vr = export(json_path, DEFAULT_SKELETON, output_path)
+            vr = export(json_path, DEFAULT_SKELETON, output_path, actuals=kwargs.get("actuals"))
         except FileNotFoundError as e:
             return SkillResult.failed(f"Export pipeline missing file: {e}")
         except Exception as e:
@@ -358,6 +358,7 @@ class GenerateValuationWorkpaperSkill(Skill):
                     trigger=str(kwargs.get("version_trigger") or ("regenerate_inputs" if inputs_override is not None else "generate")),
                     note=kwargs.get("version_note"),
                     qa_item_id=kwargs.get("qa_item_id"),
+                    parent_id=kwargs.get("version_parent_id"),
                     created_by=getattr(ctx, "user_id", None),
                 )
                 version_id, version_no = str(version.id), version.version_no
