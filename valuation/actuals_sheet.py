@@ -232,6 +232,22 @@ def add_sheet(wb, data: dict[str, Any], mode: str = "tracking_only") -> None:
             ws[f"F{r}"] = o.get("note")
             r += 1
 
+    if data.get("explanations"):
+        r = _section(ws, r + 1, "Market context for results behind forecast", last_col)
+        for x in data["explanations"]:
+            source = f"Source: {x['source']}"
+            for col, span, text in (("A", 1, x["label"]), ("B", 2, x.get("cause_label") or ""), ("D", 6, x["market_data"]), ("J", 4, source)):
+                c = ws[f"{col}{r}"]
+                c.value = text
+                c.data_type = "s"  # typed text, never a formula
+                c.font = NORMAL_FONT
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+                if span > 1:
+                    ws.merge_cells(start_row=r, start_column=c.column, end_row=r, end_column=c.column + span - 1)
+            height = max(sum(len(p) // w + 1 for p in t.split("\n")) for t, w in ((x["market_data"], 85), (source, 55)))
+            ws.row_dimensions[r].height = min(15 * height, 400)
+            r += 1
+
     if data.get("notes"):
         r = _section(ws, r + 1, "Notes", last_col)
         for n in data["notes"]:

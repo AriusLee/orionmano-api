@@ -529,3 +529,64 @@ async def test_loss_making_roll_forward(db, client):
     d_da = 45 - 96 * .5
     assert [y["y"] for y in p["years"]] == [1] and "seasonal" in p["basis_label"]
     assert p["years"][0]["delta_fcff"] == pytest.approx(d_ebitda, abs=abs(d_da) + 1e-6)
+
+
+async def test_seasonal_takes_over_once_every_flag_is_reviewed(db, client):
+    c = await company_for(db, 12, history=False)
+    fy = await add_period(db, c.id, "FY2025", FIG["FY2025"], role="actual")
+    h = await add_period(db, c.id, "H1_2025", FIG["H1_2025"], role="actual")
+    flagged = [(fy.id, fy.figures[0]), (h.id, h.figures[0])]
+    for _, f in flagged:
+        f.review_note = "Check this"
+    todo = [(str(pid), f.line_item, f.value) for pid, f in flagged]
+    await db.commit()
+    await post(client, c, entry("2026-06-30", 900))
+    for pid, line, value in todo:
+        r = (await avf(client, c))["result"]
+        assert r["basis"] == "time" and any("used automatically" in n for n in r["notes"])
+        # Confirmed as is: the same value, saved from "Check figure".
+        done = await client.put(f"/companies/{c.id}/financials/figures",
+                                json={"period_id": pid, "line_item": line, "value": value, "reason": "Agreed to the accounts"})
+        assert done.status_code == 200, done.text
+    r = (await avf(client, c))["result"]
+    assert r["basis"] == "seasonal_prior_year" and row(r, "revenue")["prorated"] == pytest.approx(960)
+
+
+async def test_market_context_for_results_behind(db, client):
+    from app.services.agent.context import AgentContext
+    from app.services.agent.registry import registry
+    from app.services.financials import actuals
+    c = await company_for(db, 12, streams=True)
+    base = await versions.active_version(db, c.id)
+    out = await registry.get("generate_valuation_workpaper").execute(
+        AgentContext(db=db, company_id=c.id, user_id=None), inputs=base.inputs, version_trigger="regenerate_inputs")
+    assert out.data["version_id"], out.message
+    db.expunge_all()
+    await post(client, c, entry("2026-06-30", 900, figures=H1, segments=[{"name": "Core", "revenue": 900}]))
+    before = await snapshot(db, c.id)
+    r = (await avf(client, c))["result"]
+    assert row(r, "revenue")["status"] == "watch" and r["explanations"] == []
+    url = f"/companies/{c.id}/financials/actual-vs-forecast/explanation"
+    good = {"fiscal_year": 2026, "period_label": r["period_label"], "key": "revenue",
+            "market_data": "=Industry revenue fell 4%", "source": "Trade body, Aug 2026", "cause": "external"}
+    for change in ({"source": " "}, {"market_data": ""}, {"key": "nope"}, {"cause": "luck"}, {"period_label": "Q1_2026"}):
+        assert (await client.put(url, json={**good, **change})).status_code == 400, change
+    assert (await client.put(url, json=good)).status_code == 200
+    assert (await client.put(url, json={**good, "key": "stream:core", "cause": None})).status_code == 200
+    saved = (await avf(client, c))["result"]["explanations"]
+    assert [(x["key"], x["label"], x["cause_label"]) for x in saved] == [("revenue", "Revenue", "External"), ("stream:core", "Core", None)]
+    assert await snapshot(db, c.id) == before
+    # Other settings leave the comments alone.
+    s = await client.patch(f"/companies/{c.id}/financials/tracking-settings", json={"include_in_report": True})
+    assert s.status_code == 200
+    db.expunge_all()
+    section = await actuals.report_section(db, c.id, None)
+    assert "- Revenue: =Industry revenue fell 4%. Cause: external. Source: Trade body, Aug 2026" in section
+    x = await client.post(f"/companies/{c.id}/financials/actual-vs-forecast/workpaper", json={})
+    assert x.status_code == 200, x.text
+    ws = load_workbook(xlsx(x.json()["xlsx_filename"]), data_only=True)["Actual vs Forecast"]
+    cells = [q.value for rw in ws.iter_rows() for q in rw]
+    assert "=Industry revenue fell 4%" in cells and "Source: Trade body, Aug 2026" in cells
+    gone = await client.put(url, json={k: good[k] for k in ("fiscal_year", "period_label", "key")})
+    assert gone.status_code == 200
+    assert [q["key"] for q in (await avf(client, c))["result"]["explanations"]] == ["stream:core"]

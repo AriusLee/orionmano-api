@@ -364,7 +364,61 @@ def _track(ctx: Context, fiscal_year: int | None = None) -> dict[str, Any] | Non
         r["baseline_label"] = f"v{v.version_no}" if v else None
         r["has_model_forecast"] = ctx.model(r["fiscal_year"]) is not None
         r["has_management_forecast"] = ctx.stored(r["fiscal_year"]) is not None
+        r["explanations"] = _explanations(ctx, r)
     return r
+
+
+# ─── Why a result is behind ──────────────────────────────────────────────────
+
+CAUSES = {"external": "External", "company": "Company-specific", "both": "Both"}
+
+
+def _explanation_period(r: dict[str, Any]) -> str:
+    return f"FY{r['fiscal_year']}:{r['period_label']}"
+
+
+def _explainable(r: dict[str, Any]) -> dict[str, str]:
+    """{key: label} of every result a comment can be attached to."""
+    return {**{x["key"]: x["label"] for x in r["rows"]},
+            **{f"stream:{im.norm_stream(s['name'])}": s["name"] for s in r["streams"]}}
+
+
+def _explanations(ctx: Context, r: dict[str, Any]) -> list[dict[str, Any]]:
+    """Market data the analyst recorded for this period, in table order."""
+    saved = ((ctx.company.actuals_tracking or {}).get("explanations") or {}).get(_explanation_period(r)) or {}
+    return [{"key": k, "label": label, "cause_label": CAUSES.get(saved[k].get("cause") or ""), **saved[k]}
+            for k, label in _explainable(r).items() if k in saved]
+
+
+async def save_explanation(db: AsyncSession, company_id: uuid.UUID, body: dict[str, Any], user_id: uuid.UUID | None) -> dict[str, Any]:
+    """Store, change or (with every field empty) remove the market data that
+    explains one result. No figure, valuation input or version changes."""
+    r = _track(await load(db, company_id), body["fiscal_year"])
+    if r is None or r["fiscal_year"] != body["fiscal_year"] or r["period_label"] != body["period_label"]:
+        raise ActualsError("The latest period has changed. Reload the page and try again.")
+    if body["key"] not in _explainable(r):
+        raise ActualsError("That line is not in the comparison")
+    text, source = (body.get("market_data") or "").strip(), (body.get("source") or "").strip()
+    cause = body.get("cause") or None
+    if cause is not None and cause not in CAUSES:
+        raise ActualsError("Cause must be external, company or both")
+    if (text or source or cause) and not (text and source):
+        raise ActualsError("Enter both the market data and its source")
+    # Locked so two people saving comments at once don't overwrite each other.
+    company = (await db.execute(select(Company).where(Company.id == company_id).with_for_update()
+                                .execution_options(populate_existing=True))).scalar_one()
+    raw = dict(company.actuals_tracking or {})
+    by_period = dict(raw.get("explanations") or {})
+    lines = dict(by_period.get(_explanation_period(r)) or {})
+    if text:
+        lines[body["key"]] = {"market_data": text, "source": source, "cause": cause, "updated_by": str(user_id) if user_id else None,
+                              "updated_at": datetime.now(timezone.utc).isoformat()}
+    else:
+        lines.pop(body["key"], None)
+    by_period[_explanation_period(r)] = lines
+    company.actuals_tracking = {**raw, "explanations": {k: v for k, v in by_period.items() if v}}
+    await db.commit()
+    return {"ok": True}
 
 
 def _stream_names(ctx: Context) -> list[str]:
@@ -1043,6 +1097,11 @@ async def report_section(db: AsyncSession, company_id: uuid.UUID, version: Valua
         pct = f"{x['variance_pct']:+.1%}" if x["variance_pct"] is not None else "n/a"
         target = "not pro-rated" if x["forecast_not_prorated"] else _n(x["prorated"])
         lines.append(f"| {x['label']} | {_n(x['forecast'])} | {target} | {_n(x['actual'])} | {_n(x['variance'])} | {pct} | {labels.get(x['status'] or '', '')} |")
+    if r["explanations"]:
+        lines += ["", "Market context:", ""]
+        for x in r["explanations"]:
+            cause = f" Cause: {x['cause_label'].lower()}." if x["cause_label"] else ""
+            lines.append(f"- {x['label']}: {' '.join(x['market_data'].split()).rstrip('.')}.{cause} Source: {' '.join(x['source'].split())}")
     now = r["trend"][-1]
     names = {"revenue": "Actual", "revenue_seasonal": "Forecast (seasonal)", "revenue_straight": "Forecast (straight line)"}
     data = [{"x": f"{p['months']}M", **{n: round(p[k], 2) for k, n in names.items() if p[k] is not None}} for p in now["points"]]

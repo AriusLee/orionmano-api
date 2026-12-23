@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -245,6 +245,22 @@ class CommentaryBody(BaseModel):
 async def write_commentary(company_id: UUID, body: CommentaryBody, db: AsyncSession = Depends(get_db),
                            user: User = Depends(get_current_user)):
     return await _guard(actuals.ai_commentary(db, company_id, body.fiscal_year))
+
+
+class ExplanationBody(BaseModel):
+    fiscal_year: int
+    period_label: str
+    key: str
+    market_data: str | None = Field(None, max_length=4000)
+    source: str | None = Field(None, max_length=1000)
+    cause: str | None = None
+
+
+@router.put("/actual-vs-forecast/explanation")
+async def save_explanation(company_id: UUID, body: ExplanationBody, db: AsyncSession = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Market data and its source for a result behind forecast. All fields empty removes it."""
+    return await _guard(actuals.save_explanation(db, company_id, body.model_dump(), user.id))
 
 
 @router.post("/actual-vs-forecast/workpaper")

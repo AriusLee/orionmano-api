@@ -24,6 +24,10 @@ Loss-making companies use the same seasonal basis. Negative figures (operating l
 
 The other bases are always one click away. On track is within 5%, watch within 15%, off track beyond that. You can change both limits. Better than forecast by more than the first limit shows as Ahead.
 
+When a result is behind forecast (Watch or Off track, for a line or a revenue stream), use **Add comment** under the table to record market data and its source, and whether the cause is external, company-specific or both. The comments go into the Excel, and into the report when "Performance since the valuation date" is on.
+
+Seasonal is used automatically once last year's "needs review" figures are all corrected or confirmed in Historical figures.
+
 Mark one-off items when you add the period; they are not multiplied up when it is annualised.
 
 ## What does not change

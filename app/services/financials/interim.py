@@ -454,7 +454,7 @@ def seasonal_shares(w: Period, prior_fy: Period | None, prior_w: Period | None,
         return None, f"FY{w.fiscal_year - 1} has no usable revenue"
     if prior_fy.flagged or prior_w.flagged:
         which = prior_fy.label if prior_fy.flagged else prior_w.label
-        return None, f"{which} has open 'needs review' flags; clear them to use it as the seasonal base"
+        return None, f"{which} has open 'needs review' flags. Seasonal is used automatically once they are all reviewed"
     if forecast_revenue and fy_rev < 0.1 * forecast_revenue:
         return None, f"FY{w.fiscal_year - 1} revenue is under 10% of the forecast, too small to be a base"
     p = w_rev / fy_rev
