@@ -590,3 +590,18 @@ async def test_market_context_for_results_behind(db, client):
     gone = await client.put(url, json={k: good[k] for k in ("fiscal_year", "period_label", "key")})
     assert gone.status_code == 200
     assert [q["key"] for q in (await avf(client, c))["result"]["explanations"]] == ["stream:core"]
+
+
+@pytest.mark.parametrize("h1_revenue, flagged, drawn", [(800, False, True), (2200, False, False), (800, True, False)])
+async def test_chart_seasonal_line_needs_a_usable_prior_year(db, client, h1_revenue, flagged, drawn):
+    c = await company_for(db, 12, history=False)
+    await add_period(db, c.id, "FY2025", {"revenue": 2000}, role="actual")
+    h = await add_period(db, c.id, "H1_2025", {"revenue": h1_revenue}, role="actual")
+    if flagged:
+        h.figures[0].review_note = "Check this"
+        await db.commit()
+    # A full year has no basis of its own to fall back from, so the chart must check.
+    await post(client, c, entry("2026-12-31", 2300, period_type="annual", months=12), confirm_warnings=True)
+    points = {p["months"]: p for p in (await avf(client, c))["result"]["trend"][-1]["points"]}
+    assert points[6]["revenue_seasonal"] == (pytest.approx(960) if drawn else None)
+    assert points[6]["revenue_straight"] == pytest.approx(1200)

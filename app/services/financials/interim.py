@@ -744,11 +744,12 @@ def track(periods: list[Period], forecast_for, settings: dict | None = None, fis
                 "ratios": ratio_rows(w, fc, s, ltm)}
 
     shares_by_b: dict[int, float] = {}
-    if prior_fy is not None and prior_fy.lines.get("revenue"):
+    if used.basis != "time":
         for b in range(1, 12):
-            c = window(periods, fy - 1, 0, b)
-            if c is not None and c.lines.get("revenue") and used.basis != "time":
-                shares_by_b[b] = c.lines["revenue"] / prior_fy.lines["revenue"]
+            # Same rules as the table: no line from a prior year it can't use.
+            s, _ = seasonal_shares(Period("", fy, 0, b, {}), prior_fy, window(periods, fy - 1, 0, b), f_rev)
+            if s is not None:
+                shares_by_b[b] = s.revenue
     if used.basis == "manual" and w.a == 0:
         shares_by_b[w.b] = used.revenue
 
