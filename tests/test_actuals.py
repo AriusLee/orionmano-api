@@ -292,7 +292,7 @@ async def test_refusals(db, client):
     assert (await post(client, c, entry("2026-06-30", 950), ok=False)).status_code == 400
 
 
-async def test_flagged_and_loss_making_prior_year_fall_back_to_time(db, client):
+async def test_flagged_prior_year_falls_back_to_time(db, client):
     c = await company_for(db, 12, history=False)
     await add_period(db, c.id, "FY2025", FIG["FY2025"], role="actual")
     h = await add_period(db, c.id, "H1_2025", FIG["H1_2025"], role="actual")
@@ -301,6 +301,106 @@ async def test_flagged_and_loss_making_prior_year_fall_back_to_time(db, client):
     await post(client, c, entry("2026-06-30", 900))
     r = (await avf(client, c))["result"]
     assert r["basis"] == "time" and any("needs review" in n for n in r["notes"])
+
+
+LOSS_FY = {"revenue": 2000, "cogs": 1400, "gross_profit": 600, "opex_total": 900, "ebitda": -300, "da": 80, "ebit": -380,
+           "profit_before_tax": -380, "tax_expense": 0, "net_income": -380}
+LOSS_H1 = {"revenue": 800, "cogs": 600, "gross_profit": 200, "opex_total": 450, "ebitda": -250, "da": 40, "ebit": -290,
+           "profit_before_tax": -290, "tax_expense": 0, "net_income": -290}
+LOSS_ACTUAL = {"revenue": 1100, "cogs": 700, "gross_profit": 400, "opex_total": 500, "ebitda": -100, "da": 45, "ebit": -145,
+               "profit_before_tax": -145, "tax_expense": 0, "net_income": -145}
+LOSS_LINES = ("ebitda", "ebit", "profit_before_tax", "net_income")
+
+
+async def loss_company(db, fye, *, opex=0.6, interim=True):
+    inputs = model_inputs(end_of(2025, fye, 12).isoformat())
+    inputs["projections"].update(opex_pct_revenue=[opex] * 5)
+    c = await make_company(db, fye=fye, history=False, inputs=inputs)
+    await add_period(db, c.id, "FY2025", LOSS_FY, role="actual")
+    if interim:
+        await add_period(db, c.id, code("H1", 2025, fye), LOSS_H1, role="actual")
+    return c
+
+
+@pytest.mark.parametrize("fye", FYES)
+async def test_loss_making_uses_seasonal_and_never_prorates_a_loss(db, client, fye):
+    c = await loss_company(db, fye)
+    await post(client, c, entry(end_of(2026, fye, 6), 1100, figures=LOSS_ACTUAL), confirm_warnings=True)
+    data = await avf(client, c)
+    r = data["result"]
+    assert r["basis"] == "seasonal_prior_year" and r["factor"] == pytest.approx(0.4)
+    rev = row(r, "revenue")
+    assert rev["prorated"] == pytest.approx(960) and rev["status"] == "ahead" and rev["annualised"] == pytest.approx(2750)
+    assert row(r, "opex")["prorated"] == pytest.approx(1440 * 0.5)
+    for basis in ("seasonal_prior_year", "time"):
+        for k in LOSS_LINES:
+            x = row(r, k, basis)
+            assert x["actual"] == LOSS_ACTUAL[k] and x["forecast"] < 0, k
+            assert x["forecast_not_prorated"] and x["actual_not_prorated"], k
+            assert [x[f] for f in ("prorated", "factor", "variance", "variance_pct", "status", "annualised")] == [None] * 6, k
+    assert row(r, "ebitda")["ltm"] == pytest.approx(-300 - 100 + 250)
+    margin = next(x for x in r["ratios"] if x["key"] == "ebitda_margin")
+    assert margin["actual"] == pytest.approx(-100 / 1100) and margin["prorated"] is None and margin["difference"] is None
+    rate = r["run_rate"]["ebitda"]
+    assert rate["achieved_per_month"] is None and rate["required_per_month"] is None and rate["annualised"] is None
+    assert all(p["ebitda_seasonal"] is None and p["ebitda_straight"] is None for p in r["trend"][-1]["points"])
+    assert any("not pro-rated" in n for n in r["notes"]) and any("not pro-rated" in b for b in data["commentary"])
+
+
+async def test_loss_against_a_profit_forecast_keeps_its_variance(db, client):
+    c = await loss_company(db, 12, opex=0.2)
+    await post(client, c, entry("2026-06-30", 1100, figures=LOSS_ACTUAL), confirm_warnings=True)
+    x = row((await avf(client, c))["result"], "ebitda")
+    target = 960 - 1200 * 600 / 1400 - 480 * 0.5
+    assert x["prorated"] == pytest.approx(target) and x["variance"] == pytest.approx(-100 - target)
+    assert x["status"] == "off_track" and x["annualised"] is None and x["actual_not_prorated"]
+
+
+async def test_full_year_loss_is_compared_in_full(db, client):
+    c = await loss_company(db, 12)
+    await post(client, c, entry("2026-12-31", 2400, figures={**LOSS_FY, "revenue": 2400, "gross_profit": 1000, "ebitda": 100,
+               "ebit": 20, "profit_before_tax": 20, "net_income": 20}, period_type="annual", months=12), confirm_warnings=True)
+    x = row((await avf(client, c))["result"], "ebitda")
+    assert x["prorated"] == pytest.approx(x["forecast"]) and x["forecast"] < 0 and x["status"] == "ahead"
+
+
+async def test_loss_making_without_prior_interim_uses_time(db, client):
+    c = await loss_company(db, 12, interim=False)
+    await post(client, c, entry("2026-06-30", 1100, figures=LOSS_ACTUAL), confirm_warnings=True)
+    r = (await avf(client, c))["result"]
+    assert r["basis"] == "time" and any("comparative" in n for n in r["notes"])
+    assert row(r, "ebitda")["prorated"] is None
+
+
+@pytest.mark.parametrize("opex", [0.6, 0.2])
+async def test_loss_making_excel_matches_web(db, client, opex):
+    from app.services.agent.context import AgentContext
+    from app.services.agent.registry import registry
+    c = await loss_company(db, 3, opex=opex)
+    base = await versions.active_version(db, c.id)
+    out = await registry.get("generate_valuation_workpaper").execute(
+        AgentContext(db=db, company_id=c.id, user_id=None), inputs=base.inputs, version_trigger="regenerate_inputs")
+    assert out.data["version_id"], out.message
+    db.expunge_all()
+    await post(client, c, entry(end_of(2026, 3, 6), 1100, figures=LOSS_ACTUAL,
+               one_off_items=[{"line": "opex_total", "amount": 20, "note": "Listing costs"}]), confirm_warnings=True)
+    r = await client.post(f"/companies/{c.id}/financials/actual-vs-forecast/workpaper", json={})
+    assert r.status_code == 200 and r.json()["computed"], r.text
+    ws = load_workbook(xlsx(r.json()["xlsx_filename"]), data_only=True)["Actual vs Forecast"]
+    bad = [x.coordinate for rw in ws.iter_rows() for x in rw if isinstance(x.value, str) and x.value.startswith(("#", "Err:"))]
+    assert not bad
+    labels = {"on_track": "On track", "ahead": "Ahead", "watch": "Watch", "off_track": "Off track", None: None}
+    for i, x in enumerate((await avf(client, c))["result"]["rows"]):
+        n = 14 + i
+        for col, f in {"D": "prorated", "E": "actual", "F": "variance", "G": "variance_pct", "H": "annualised", "K": "ltm"}.items():
+            v = ws[f"{col}{n}"].value
+            if x[f] is not None:
+                assert v == pytest.approx(x[f], abs=1e-6), (x["key"], f)
+            else:
+                assert v in (None, "", "Not pro-rated"), (x["key"], f, v)
+        assert (ws[f"D{n}"].value == "Not pro-rated") == x["forecast_not_prorated"], x["key"]
+        assert (ws[f"H{n}"].value == "Not pro-rated") == x["actual_not_prorated"], x["key"]
+        assert (ws[f"M{n}"].value or None) == labels[x["status"]], x["key"]
 
 
 async def test_rebase(db, client):
@@ -416,3 +516,16 @@ async def test_uploaded_accounts_go_beside_the_forecast(db, client):
     p = r.json()
     assert p["basis"] == "audited" and p["currency"] == "USD"
     assert [(f["line_item"], f["value"], f["source_page"]) for f in p["figures"]] == [("revenue", 2100, "7")]
+
+
+async def test_loss_making_roll_forward(db, client):
+    c = await loss_company(db, 12)
+    await post(client, c, entry("2026-06-30", 1100, figures=LOSS_ACTUAL), confirm_warnings=True)
+    r = await client.get(f"/companies/{c.id}/valuation/roll-forward/preview")
+    assert r.status_code == 200, r.text
+    p = r.json()
+    # Revenue and each cost keep their own seasonal share; the loss itself is never scaled.
+    d_ebitda = -100 - (2400 * .4 - 1200 * 600 / 1400 - 1440 * .5)
+    d_da = 45 - 96 * .5
+    assert [y["y"] for y in p["years"]] == [1] and "seasonal" in p["basis_label"]
+    assert p["years"][0]["delta_fcff"] == pytest.approx(d_ebitda, abs=abs(d_da) + 1e-6)

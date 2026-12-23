@@ -11,6 +11,8 @@ Conventions
   - Subtotals are composed from their component lines, so each column adds up.
     What a reported subtotal contains beyond those components (other income,
     finance costs) is carried as a residual at that subtotal.
+  - A negative item (operating loss, negative EBITDA, net loss) is never
+    pro-rated or annualised in an interim period: it is shown as reported.
 """
 
 from __future__ import annotations
@@ -432,11 +434,9 @@ class Shares:
         return self.by_line.get(line, self.revenue)
 
 
-def _is_loss(lines: dict[str, float]) -> bool:
-    for k in ("net_income", "ebit", "ebitda"):
-        if k in lines:
-            return lines[k] < 0
-    return False
+def _as_reported(w: Period, value: float | None) -> bool:
+    """A negative item in an interim period: shown as is, never pro-rated."""
+    return w.months < 12 and value is not None and value < 0
 
 
 def seasonal_shares(w: Period, prior_fy: Period | None, prior_w: Period | None,
@@ -455,8 +455,6 @@ def seasonal_shares(w: Period, prior_fy: Period | None, prior_w: Period | None,
     if prior_fy.flagged or prior_w.flagged:
         which = prior_fy.label if prior_fy.flagged else prior_w.label
         return None, f"{which} has open 'needs review' flags; clear them to use it as the seasonal base"
-    if _is_loss(prior_fy.lines):
-        return None, f"FY{w.fiscal_year - 1} was loss-making, so its pattern is not a reliable base"
     if forecast_revenue and fy_rev < 0.1 * forecast_revenue:
         return None, f"FY{w.fiscal_year - 1} revenue is under 10% of the forecast, too small to be a base"
     p = w_rev / fy_rev
@@ -596,16 +594,20 @@ def line_table(w: Period, fc: Forecast | None, shares: Shares, ltm: dict[str, fl
     rows = []
     for k in LINE_ORDER:
         a = w.lines.get(k)
+        # Subtotals are still composed through a loss, so the lines below one add up.
+        loss_fc, loss_a = _as_reported(w, f.get(k)), _as_reported(w, a)
+        target = None if loss_fc else fp.get(k)
         rows.append({
             "key": k, "label": LINE_LABELS[k], "is_cost": k in COST_LINES,
-            "forecast": f.get(k), "factor": (shares.of(k) if k in BASE_LINES else
+            "forecast": f.get(k), "factor": (None if loss_fc else shares.of(k) if k in BASE_LINES else
                                              (fp[k] / f[k] if fp.get(k) is not None and f.get(k) else None)),
-            "factor_source": shares.source.get(k), "prorated": fp.get(k), "actual": a,
-            "derived": k in w.derived, "annualised": ann.get(k), "ltm": ltm.get(k),
+            "factor_source": shares.source.get(k), "prorated": target, "actual": a,
+            "forecast_not_prorated": loss_fc, "actual_not_prorated": loss_a,
+            "derived": k in w.derived, "annualised": None if loss_a else ann.get(k), "ltm": ltm.get(k),
             "prior_fy": prior_fy.lines.get(k) if prior_fy else None,
             "prior_interim": prior_w.lines.get(k) if prior_w else None,
             "one_off": offs.get(k) or 0.0, "fx_effect": w.fx_effect.get(k),
-            **_variance(a, fp.get(k), k in COST_LINES, bands),
+            **_variance(a, target, k in COST_LINES, bands),
         })
     return rows
 
@@ -622,6 +624,8 @@ def ratio_rows(w: Period, fc: Forecast | None, shares: Shares, ltm: dict[str, fl
     for key, label, line, higher_better in RATIOS:
         f_full = ratio(fc.lines, line) if fc else None
         f, a = ratio(fp, line), ratio(w.lines, line)
+        if fc and _as_reported(w, fc.lines.get(line)):
+            f = None
         diff = a - f if a is not None and f is not None else None
         out.append({"key": key, "label": label, "forecast": f_full, "prorated": f, "actual": a, "difference": diff,
                     "favourable": None if diff is None or abs(diff) < 5e-5 else (diff > 0) == higher_better,
@@ -653,7 +657,7 @@ def stream_rows(w: Period, fc: Forecast | None, shares: Shares, prior_fy: Period
         own = shares.basis == "seasonal_prior_year" and x and y and 0 < x / y < 1
         p = x / y if own else shares.revenue
         row = {"name": name, "forecast": f, "factor": p, "prorated": f * p if f is not None else None, "actual": a,
-               "annualised": a / p if a is not None else None,
+               "annualised": a / p if a is not None and not _as_reported(w, a) else None,
                "ltm": y + a - x if None not in (x, y, a) else None,
                "variance": None, "variance_pct": None, "favourable": None, "status": None}
         if f is not None and abs(f) < _EPS:
@@ -691,6 +695,8 @@ def trend(periods: list[Period], fy: int, forecasts: dict[int, Forecast | None],
             pt: dict[str, Any] = {"months": b, "label": f"{b}M"}
             for k in ("revenue", "ebitda"):
                 f = fc.lines.get(k) if fc else None
+                if f is not None and f < 0:
+                    f = None  # a forecast loss has no path through the year
                 pt[k] = w.lines.get(k) if w else None
                 pt[f"{k}_straight"] = f * b / 12 if f is not None else None
                 pt[f"{k}_seasonal"] = f * share if f is not None and share is not None else None
@@ -754,12 +760,15 @@ def track(periods: list[Period], forecast_for, settings: dict | None = None, fis
         left = 12 - w.b if w.a == 0 else None
         off = one_off_lines(w.one_offs).get(key, 0.0)
         ann = next(r["annualised"] for r in main["rows"] if r["key"] == key)
-        return {"achieved_per_month": (a - off) / w.months,
-                "required_per_month": (f - a) / left if f is not None and left else None,
+        return {"achieved_per_month": None if _as_reported(w, a) else (a - off) / w.months,
+                "required_per_month": (f - a) / left if f is not None and f >= 0 and left else None,
                 "months_left": left, "annualised": ann,
                 "annualised_pct_of_forecast": ann / f if f and f > 0 and ann is not None else None}
 
     main = view(used)
+    negative = [r["label"] for r in main["rows"] if r["forecast_not_prorated"] or r["actual_not_prorated"]]
+    if negative:
+        notes.append(f"Negative figures are shown as reported and not pro-rated: {', '.join(negative)}.")
     streams = stream_rows(w, fc, used, prior_fy, prior_w, bands, configured_streams or [])
     if w.segments and w.lines.get("revenue"):
         gap = w.lines["revenue"] - sum(w.segments.values())

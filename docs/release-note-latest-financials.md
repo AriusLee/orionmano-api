@@ -17,8 +17,10 @@ Interim codes use the calendar year the period ends in. With a 31 March year end
 ## How interim figures are compared
 
 - **Seasonal** (default): the share of last year's total earned in the same months. Needs last year's full year and the same interim period.
-- **Time**: months divided by 12. Used when last year is missing, loss-making, under 10% of the forecast, or has figures marked "needs review". The page says why.
+- **Time**: months divided by 12. Used when last year's full year or same interim period is missing, its revenue is under 10% of the forecast, or it has figures marked "needs review". The page says why.
 - **Manual**: shares you enter in Settings on the tab.
+
+Loss-making companies use the same seasonal basis. Negative figures (operating loss, negative EBITDA, net loss) are shown as reported and never pro-rated or annualised. If the forecast for a line is a loss, that line has no period forecast, variance or status; the actual is shown beside the full-year forecast.
 
 The other bases are always one click away. On track is within 5%, watch within 15%, off track beyond that. You can change both limits. Better than forecast by more than the first limit shows as Ahead.
 

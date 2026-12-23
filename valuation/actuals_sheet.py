@@ -28,6 +28,7 @@ _CHAIN = {"gross_profit": ("revenue", "cogs"), "ebitda": ("gross_profit", "opex"
           "profit_before_tax": ("ebit", None), "net_income": ("profit_before_tax", "tax")}
 HEADERS = ("Line item", "FY forecast", "Pro-rata factor", "Pro-rated forecast", "Actual", "Variance", "Variance %",
            "Annualised actual", "Prior FY", "Prior-year interim", "LTM", "Of which one-off", "Status")
+NOT_PRORATED = "Not pro-rated"
 _INPUT = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 # Projections cells behind each forecast line; the label guards against an
 # older workbook whose rows sit elsewhere.
@@ -108,8 +109,30 @@ def add_sheet(wb, data: dict[str, Any], mode: str = "tracking_only") -> None:
         return f"{col}{row_of[prev]}" + (f"-{col}{row_of[minus]}" if minus else "")
 
     def composable(key: str, field: str) -> bool:
-        prev, minus = _CHAIN[key]
-        return rows[prev].get(field) is not None and (minus is None or rows[minus].get(field) is not None)
+        flag = {"prorated": "forecast_not_prorated", "annualised": "actual_not_prorated"}[field]
+        return all(rows[x].get(field) is not None or rows[x].get(flag) for x in _CHAIN[key] if x)
+
+    # A negative item shows "Not pro-rated", so a subtotal can't read the cell
+    # above it; these spell the arithmetic out from the component lines.
+    def prorated_expr(key: str) -> str:
+        r = row_of[key]
+        if key not in _CHAIN:
+            return f"B{r}*C{r}"
+        if not composable(key, "prorated"):
+            return f"B{r}*actuals_prorata_factor"
+        return "-".join(prorated_expr(x) for x in _CHAIN[key] if x)
+
+    def annualised_expr(key: str) -> str:
+        r = row_of[key]
+        if key in _CHAIN and composable(key, "annualised"):
+            prev, minus = _CHAIN[key]
+            head = annualised_expr(prev) + (f"-({annualised_expr(minus)})" if minus else "")
+            return (f"{head}+((E{r}-({compose('E', key)}))-(L{r}-({compose('L', key)})))"
+                    f"/actuals_prorata_factor+(L{r}-({compose('L', key)}))")
+        return f"(E{r}-L{r})/{'actuals_prorata_factor' if key in _CHAIN else f'C{r}'}+L{r}"
+
+    def unless_negative(cell: str, expr: str) -> str:
+        return f'=IF(AND(actuals_months<12,{cell}<0),"{NOT_PRORATED}",{expr})'
 
     for k in LINES:
         r, d = row_of[k], rows[k]
@@ -125,10 +148,9 @@ def add_sheet(wb, data: dict[str, Any], mode: str = "tracking_only") -> None:
             if not sub:
                 own = seasonal and d.get("factor_source") == "own" and k != "revenue"
                 ws[f"C{r}"] = f"=J{r}/I{r}" if own else "=actuals_prorata_factor"
-                ws[f"D{r}"] = f"=B{r}*C{r}"
             else:
-                ws[f"D{r}"] = f"={compose('D', k)}" if composable(k, "prorated") else f"=B{r}*actuals_prorata_factor"
                 ws[f"C{r}"] = f'=IFERROR(D{r}/B{r},"")'
+            ws[f"D{r}"] = unless_negative(f"B{r}", prorated_expr(k))
         elif not sub and seasonal:
             ws[f"C{r}"] = f"=J{r}/I{r}" if d.get("factor_source") == "own" else "=actuals_prorata_factor"
         elif not sub:
@@ -140,18 +162,13 @@ def add_sheet(wb, data: dict[str, Any], mode: str = "tracking_only") -> None:
         if d["actual"] is not None:
             ws[f"E{r}"].fill = _INPUT
             if d["forecast"] is not None:
-                ws[f"F{r}"] = f"=E{r}-D{r}"
+                ws[f"F{r}"] = f'=IF(ISNUMBER(D{r}),E{r}-D{r},"")'
                 ws[f"G{r}"] = f'=IFERROR(F{r}/ABS(D{r}),"")'
                 good = "<" if d["is_cost"] else ">"
                 b = data["bands"]
                 ws[f"M{r}"] = (f'=IF(G{r}="","",IF(ABS(G{r})<={b["on_track"]},"On track",IF(F{r}{good}0,"Ahead",'
                                f'IF(ABS(G{r})<={b["watch"]},"Watch","Off track"))))')
-            if sub and composable(k, "annualised"):
-                ws[f"H{r}"] = (f"={compose('H', k)}+((E{r}-({compose('E', k)}))-(L{r}-({compose('L', k)})))"
-                               f"/actuals_prorata_factor+(L{r}-({compose('L', k)}))")
-            else:
-                f = "actuals_prorata_factor" if sub else f"C{r}"
-                ws[f"H{r}"] = f"=(E{r}-L{r})/{f}+L{r}"
+            ws[f"H{r}"] = unless_negative(f"E{r}", annualised_expr(k))
             if annual:
                 ws[f"K{r}"] = f"=E{r}"
             elif d.get("ltm") is not None:
@@ -194,7 +211,8 @@ def add_sheet(wb, data: dict[str, Any], mode: str = "tracking_only") -> None:
             if s["forecast"] is not None:
                 ws[f"D{r}"] = f"=B{r}*C{r}"
             if s["actual"] is not None:
-                ws[f"H{r}"] = f"=E{r}/C{r}"
+                if s["annualised"] is not None:
+                    ws[f"H{r}"] = f"=E{r}/C{r}"
                 if s["forecast"] is not None:
                     ws[f"F{r}"] = f"=E{r}-D{r}"
                     ws[f"G{r}"] = f'=IFERROR(F{r}/ABS(D{r}),"")'

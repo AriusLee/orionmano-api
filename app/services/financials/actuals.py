@@ -682,6 +682,9 @@ def commentary(r: dict[str, Any], units: ModelUnits) -> list[str]:
     if e["variance"] is not None:
         out.append(f"EBITDA is {_n(e['actual'])} against {_n(e['prorated'])}, {_n(abs(e['variance']))} "
                    f"{'better' if e['variance'] > 0 else 'worse' if e['variance'] < 0 else 'different'}.")
+    elif e["actual"] is not None and e.get("forecast_not_prorated"):
+        out.append(f"EBITDA is {_n(e['actual'])} as reported. The full-year forecast is a loss of {_n(abs(e['forecast']))}, "
+                   "which is not pro-rated.")
     rr = r["run_rate"]["revenue"]
     if rr and rr["required_per_month"] is not None and not r["is_annual"]:
         out.append(f"Reaching the FY{r['fiscal_year']} revenue forecast needs {_n(rr['required_per_month'])} a month for the "
@@ -1038,7 +1041,8 @@ async def report_section(db: AsyncSession, company_id: uuid.UUID, version: Valua
         if x["actual"] is None:
             continue
         pct = f"{x['variance_pct']:+.1%}" if x["variance_pct"] is not None else "n/a"
-        lines.append(f"| {x['label']} | {_n(x['forecast'])} | {_n(x['prorated'])} | {_n(x['actual'])} | {_n(x['variance'])} | {pct} | {labels.get(x['status'] or '', '')} |")
+        target = "not pro-rated" if x["forecast_not_prorated"] else _n(x["prorated"])
+        lines.append(f"| {x['label']} | {_n(x['forecast'])} | {target} | {_n(x['actual'])} | {_n(x['variance'])} | {pct} | {labels.get(x['status'] or '', '')} |")
     now = r["trend"][-1]
     names = {"revenue": "Actual", "revenue_seasonal": "Forecast (seasonal)", "revenue_straight": "Forecast (straight line)"}
     data = [{"x": f"{p['months']}M", **{n: round(p[k], 2) for k, n in names.items() if p[k] is not None}} for p in now["points"]]
